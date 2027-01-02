@@ -15,6 +15,7 @@
 
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
 #include <lwip/dns.h>
+#include <lwip/netif.h>
 #endif
 
 namespace esphome::wireguard {
@@ -34,13 +35,10 @@ void Wireguard::setup() {
   this->wg_config_.address = this->address_;
   this->wg_config_.private_key = this->private_key_;
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
-  // start_connection_() fills in the address before connecting
-  this->wg_config_.endpoint = this->endpoint_ip_;
   ip_addr_t literal;
-  if (ipaddr_aton(this->peer_endpoint_, &literal)) {
-    this->endpoint_is_literal_ = true;
-    ipaddr_ntoa_r(&literal, this->endpoint_ip_, sizeof(this->endpoint_ip_));
-  }
+  this->endpoint_is_literal_ = ipaddr_aton(this->peer_endpoint_, &literal);
+  // For a name, start_connection_() fills in the address before connecting
+  this->wg_config_.endpoint = this->endpoint_is_literal_ ? this->peer_endpoint_ : this->endpoint_ip_;
 #else
   this->wg_config_.endpoint = this->peer_endpoint_;
 #endif
@@ -85,10 +83,12 @@ void Wireguard::loop() {
   }
 
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
+  if (!network::is_connected()) {
+    this->discard_endpoint_();
+    return;
+  }
   const EndpointDnsState state = this->endpoint_dns_state_.load();
-  if ((state == EndpointDnsState::ENDPOINT_DNS_STATE_RESOLVED ||
-       state == EndpointDnsState::ENDPOINT_DNS_STATE_FAILED) &&
-      network::is_connected()) {
+  if (state == EndpointDnsState::ENDPOINT_DNS_STATE_RESOLVED || state == EndpointDnsState::ENDPOINT_DNS_STATE_FAILED) {
     this->start_connection_();
   }
 #endif
@@ -129,10 +129,10 @@ void Wireguard::update() {
       this->wg_reconnect_time_ = this->wg_peer_offline_time_;
     } else if (this->enabled_) {
       ESP_LOGD(TAG, LOGMSG_PEER_STATUS, LOGMSG_OFFLINE, latest_handshake.c_str());
-#if defined(USE_ESP32) && USE_NETWORK_IPV6
-      this->check_endpoint_family_();
-#endif
       if (millis() - this->wg_reconnect_time_ >= RECONNECT_INTERVAL_MS) {
+#if defined(USE_ESP32) && USE_NETWORK_IPV6
+        this->switch_endpoint_family_();
+#endif
         this->wg_reconnect_time_ = millis();
         this->stop_connection_();
       }
@@ -218,6 +218,9 @@ void Wireguard::enable() {
 
 void Wireguard::disable() {
   this->enabled_ = false;
+#if defined(USE_ESP32) && USE_NETWORK_IPV6
+  this->discard_endpoint_();
+#endif
   this->defer([this]() { this->stop_connection_(); });  // defer to avoid blocking running loop
   ESP_LOGI(TAG, "Disabled");
   this->publish_enabled_state();
@@ -270,6 +273,11 @@ void Wireguard::start_connection_() {
   if (this->wg_connected_ == ESP_OK) {
     ESP_LOGI(TAG, "Connection started");
     this->wg_reconnect_time_ = millis();  // the attempt gets the full interval
+#if defined(USE_ESP32) && USE_NETWORK_IPV6
+    if (this->is_endpoint_ipv6_()) {
+      this->set_timeout(IPV6_ADDRESS_TIMEOUT_ID, IPV6_ADDRESS_TIMEOUT_MS, [this]() { this->check_ipv6_address_(); });
+    }
+#endif
   } else if (this->wg_connected_ == ESP_ERR_RETRY) {
     ESP_LOGD(TAG, "Waiting for endpoint IP address to be available");
     return;
@@ -296,16 +304,28 @@ void Wireguard::start_connection_() {
 #if defined(USE_ESP32) && USE_NETWORK_IPV6
 void Wireguard::endpoint_dns_callback(const char *name, const ip_addr_t *ipaddr, void *arg) {
   auto *self = static_cast<Wireguard *>(arg);
-  if (ipaddr != nullptr && ipaddr_ntoa_r(ipaddr, self->endpoint_ip_, sizeof(self->endpoint_ip_)) != nullptr) {
-    self->endpoint_dns_state_.store(EndpointDnsState::ENDPOINT_DNS_STATE_RESOLVED);
-  } else {
-    self->endpoint_dns_state_.store(EndpointDnsState::ENDPOINT_DNS_STATE_FAILED);
+  const bool resolved =
+      ipaddr != nullptr && ipaddr_ntoa_r(ipaddr, self->endpoint_ip_, sizeof(self->endpoint_ip_)) != nullptr;
+  self->endpoint_dns_state_.store(resolved ? EndpointDnsState::ENDPOINT_DNS_STATE_RESOLVED
+                                           : EndpointDnsState::ENDPOINT_DNS_STATE_FAILED);
+  App.wake_loop_threadsafe();
+}
+
+void Wireguard::discard_endpoint_() {
+  if (this->endpoint_dns_state_.load() != EndpointDnsState::ENDPOINT_DNS_STATE_IDLE) {
+    this->endpoint_discard_ = true;
   }
+  this->endpoint_second_family_ = false;
 }
 
 bool Wireguard::resolve_endpoint_() {
   if (this->endpoint_is_literal_) {
     return true;
+  }
+
+  if (this->endpoint_discard_ && this->endpoint_dns_state_.load() != EndpointDnsState::ENDPOINT_DNS_STATE_PENDING) {
+    this->endpoint_discard_ = false;
+    this->endpoint_dns_state_.store(EndpointDnsState::ENDPOINT_DNS_STATE_IDLE);
   }
 
   // Ask for one family at a time: LWIP_DNS_ADDRTYPE_IPV6_IPV4 returns a cached A record without asking for AAAA.
@@ -348,30 +368,38 @@ bool Wireguard::resolve_endpoint_() {
   }
 }
 
-bool Wireguard::has_routable_ipv6_address() {
-  for (const auto &address : network::get_ip_addresses()) {
-    const ip_addr_t addr = address;
-    if (address.is_ip6() && address.is_set() && !ip6_addr_islinklocal(ip_2_ip6(&addr))) {
-      return true;
-    }
-  }
-  return false;
+bool Wireguard::is_endpoint_ipv6_() const {
+  return !this->endpoint_is_literal_ && strchr(this->endpoint_ip_, ':') != nullptr;
 }
 
-void Wireguard::check_endpoint_family_() {
+void Wireguard::check_ipv6_address_() {
+  if (this->wg_connected_ != ESP_OK || this->is_peer_up()) {
+    return;
+  }
+  {
+    LwIPLock lock;
+    // The library sends through the default interface
+    if (netif_default != nullptr) {
+      for (int i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
+        if (ip6_addr_isvalid(netif_ip6_addr_state(netif_default, i)) &&
+            !ip6_addr_islinklocal(netif_ip6_addr(netif_default, i))) {
+          return;
+        }
+      }
+    }
+  }
+  this->switch_endpoint_family_();
+  this->stop_connection_();
+  this->start_connection_();
+}
+
+void Wireguard::switch_endpoint_family_() {
   if (this->endpoint_is_literal_ || this->wg_connected_ != ESP_OK) {
     return;
   }
-  const uint32_t elapsed = millis() - this->wg_reconnect_time_;
-  const bool ipv6 = strchr(this->endpoint_ip_, ':') != nullptr;
-  const bool no_ipv6_address = ipv6 && elapsed >= IPV6_ADDRESS_TIMEOUT_MS && !Wireguard::has_routable_ipv6_address();
-  if (elapsed < RECONNECT_INTERVAL_MS && !no_ipv6_address) {
-    return;
-  }
+  const bool ipv6 = this->is_endpoint_ipv6_();
   this->endpoint_prefer_ipv6_ = !ipv6;
   ESP_LOGD(TAG, "No answer from " LOG_SECRET("%s") ", trying IPv%c first", this->endpoint_ip_, ipv6 ? '4' : '6');
-  this->wg_reconnect_time_ = millis();
-  this->stop_connection_();
 }
 #endif
 
@@ -383,6 +411,9 @@ void Wireguard::stop_connection_() {
       esp_wireguard_disconnect(&(this->wg_ctx_));
     }
     this->wg_connected_ = ESP_FAIL;
+#if defined(USE_ESP32) && USE_NETWORK_IPV6
+    this->cancel_timeout(IPV6_ADDRESS_TIMEOUT_ID);
+#endif
   }
 }
 

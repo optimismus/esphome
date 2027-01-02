@@ -154,9 +154,13 @@ class Wireguard final : public PollingComponent {
    * @return true when endpoint_ip_ holds the address to connect to
    */
   bool resolve_endpoint_();
-  /// Try the other address family first on the next attempt if this one got no answer.
-  void check_endpoint_family_();
-  static bool has_routable_ipv6_address();
+  /// Discard the result of a finished or running lookup, the next attempt resolves again.
+  void discard_endpoint_();
+  /// Give up on an IPv6 endpoint early when the device has no address to reach it from.
+  void check_ipv6_address_();
+  /// Stop the current attempt, the next one asks for the other address family first.
+  void switch_endpoint_family_();
+  bool is_endpoint_ipv6_() const;
   static void endpoint_dns_callback(const char *name, const ip_addr_t *ipaddr, void *arg);
 
   /// Written by the lwIP task while endpoint_dns_state_ is pending, by the main loop otherwise.
@@ -165,6 +169,8 @@ class Wireguard final : public PollingComponent {
   bool endpoint_is_literal_{false};
   /// Address family asked for first.
   bool endpoint_prefer_ipv6_{true};
+  /// The device was disabled or offline during the lookup, its result may be outdated.
+  bool endpoint_discard_{false};
   /// The name has no record of the first family, the second one is being asked for.
   bool endpoint_second_family_{false};
 #endif
@@ -182,6 +188,7 @@ static constexpr size_t MASK_KEY_BUFFER_SIZE = 12;
 static constexpr uint32_t RECONNECT_INTERVAL_MS = 30000;
 /// Time SLAAC gets to assign an address before an IPv6 endpoint is given up on.
 static constexpr uint32_t IPV6_ADDRESS_TIMEOUT_MS = 5000;
+static constexpr uint32_t IPV6_ADDRESS_TIMEOUT_ID = 0;
 
 /// Strip most part of the key only for secure printing
 void mask_key_to(char *buffer, size_t len, const char *key);
